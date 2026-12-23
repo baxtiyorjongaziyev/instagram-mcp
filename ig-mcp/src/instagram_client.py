@@ -2,7 +2,9 @@
 Instagram API client for MCP server.
 """
 
+import asyncio
 import json
+import logging
 from datetime import datetime, timedelta
 from io import BytesIO
 from typing import Any, Dict, List, Optional
@@ -32,6 +34,13 @@ from .models.instagram_models import (
 )
 
 logger = structlog.get_logger(__name__)
+
+# httpx logs full request URLs at INFO, and ours carry the access token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+# Meta processes videos asynchronously; publishing before FINISHED fails.
+VIDEO_POLL_SECONDS = 5
+VIDEO_POLL_ATTEMPTS = 40
 
 
 class InstagramAPIError(Exception):
@@ -240,7 +249,8 @@ class InstagramClient:
                     "Making API request",
                     method=method,
                     endpoint=endpoint,
-                    params=params,
+                    # Never log the access token.
+                    params={k: v for k, v in params.items() if k != "access_token"},
                 )
 
                 if method.upper() == "GET":
@@ -406,6 +416,27 @@ class InstagramClient:
             )
             raise InstagramAPIError(f"Failed to get media insights: {str(e)}")
 
+    async def _wait_for_container(self, container_id: str) -> None:
+        """Wait until Meta has finished processing a video container."""
+        for _ in range(VIDEO_POLL_ATTEMPTS):
+            data = await self._make_request(
+                "GET",
+                container_id,
+                params={"fields": "status_code,status"},
+                use_cache=False,
+            )
+            status = data.get("status_code")
+            if status == "FINISHED":
+                return
+            if status in ("ERROR", "EXPIRED"):
+                raise InstagramAPIError(
+                    f"Video processing failed: {data.get('status', status)}"
+                )
+            await asyncio.sleep(VIDEO_POLL_SECONDS)
+        raise InstagramAPIError(
+            f"Video {container_id} is still processing; it was not published"
+        )
+
     async def publish_media(self, request: PublishMediaRequest) -> PublishMediaResponse:
         """Publish media to Instagram account."""
         account_id = self.settings.instagram_business_account_id
@@ -426,6 +457,7 @@ class InstagramClient:
             if request.image_url:
                 container_data["image_url"] = str(request.image_url)
             elif request.video_url:
+                container_data["media_type"] = "REELS"
                 container_data["video_url"] = str(request.video_url)
             else:
                 raise InstagramAPIError("Either image_url or video_url is required")
@@ -438,6 +470,8 @@ class InstagramClient:
             )
 
             container_id = container_response["id"]
+            if "video_url" in container_data:
+                await self._wait_for_container(container_id)
 
             # Step 2: Publish the media
             publish_data = {"creation_id": container_id}
